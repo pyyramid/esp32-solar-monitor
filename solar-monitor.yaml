@@ -1,0 +1,694 @@
+esphome:
+  name: solar-monitor
+  friendly_name: Solar & Battery 24V Monitor
+
+substitutions:
+  tg_token: !secret tg_token
+  tg_chat: !secret tg_chat
+  # Сенсор стає NaN через фільтр timeout, якщо BLE замовк. Поріг довший за алерт втрати зв'язку.
+  bms_stale: 90s
+  mppt_stale: 180s
+  # Таймаути логіки алертів і розрахунку інвертора (мс)
+  inv_max_age_ms: '60000'
+  bms_lost_ms: '60000'
+  mppt_lost_ms: '120000'
+  start_lost_ms: '120000'
+  # Пауза перед повторною спробою відправки проваленого алерта (захист від шторму HTTPS)
+  tg_retry_backoff_ms: '120000'
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+# 8MB PSRAM (Octal) — перевір, що модуль саме ESP32-S3-N16R8!
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  baud_rate: 0
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # LIGHT (дефолт ESP32) вводить модем у сон і рве GATT-з'єднання JK BMS.
+  power_save_mode: none
+  ap:
+    password: !secret ap_password
+
+# reboot_timeout: 0s -- інакше без клієнта HA пристрій перезавантажується кожні 15 хв
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_key
+
+# Пароль OTA вимкнено (оновлення без пароля — лише в довіреній LAN).
+ota:
+  - platform: esphome
+
+# Digest auth не передає пароль відкритим текстом, але сам HTTP без TLS — лише для довіреної LAN.
+web_server:
+  port: 80
+  version: 3
+  auth:
+    type: digest
+    username: admin
+    password: !secret web_password
+
+# Сертифікати перевіряються (verify_ssl за замовчуванням true).
+# timeout — на одну фазу (DNS, TCP або TLS). Watchdog довший за суму фаз,
+# інакше повільний хендшейк перезавантажує плату посеред запиту.
+http_request:
+  timeout: 8s
+  watchdog_timeout: 25s
+
+# jk-bms зафіксовано на коміті main від 2026-12-14 (refresh: 0s для фіксованого SHA).
+external_components:
+  - source:
+      type: git
+      url: https://github.com/syssi/esphome-jk-bms
+      ref: aeb83c249c54bd10434fc01a78d9753d385c9d04
+    refresh: 0s
+  - source:
+      type: local
+      path: my_components
+    components: [victron_ble]
+
+esp32_ble_tracker:
+  scan_parameters:
+    # Дані Victron лежать в advertising-пакеті. Active scan лише заважає з'єднанню JK.
+    active: false
+
+ble_client:
+  - mac_address: "  Z1:Z1:Z1:Z1:Z1:Z1"
+    id: jkbms_ble
+
+jk_bms_ble:
+  - ble_client_id: jkbms_ble
+    # JK02_32S — для нових плат JK (v11+/v14+/PB). Для старіших (<v11) зміни на JK02_24S.
+    protocol_version: JK02_32S
+    throttle: 5s
+
+victron_ble:
+  - id: victron_mppt
+    mac_address: "X1:X1:X1:X1:X1:X1"
+    bindkey: !secret victron_bindkey
+
+globals:
+  # Telegram (uint32_t дає удвічі більший запас за signed int)
+  - id: last_update_id
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: tg_primed          # true після першої успішної відповіді getUpdates
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: pending_status     # команда прийшла, звіт відправляється окремо від опитування
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: pending_cells
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Мітки останніх валідних (не-NaN) даних. 0 = ще не було жодного пакета.
+  - id: last_bms_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_bms_cur_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_mppt_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_mppt_cur_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Лічильники debounce (захист від пускових просадок і коротких сплесків)
+  - id: cnt_cell_warn
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: cnt_cell_crit
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: cnt_delta
+    type: int
+    restore_value: no
+    initial_value: '0'
+  # Прапори алертів (гістерезис: один алерт на подію)
+  # Індекс масивів збігається з alert_id (0 не використовується):
+  # 1 soc, 2 cell_warn, 3 cell_crit, 4 cell_high, 5 delta, 6 temp, 7 temp_low, 8 bms_lost, 9 mppt_lost
+  - {id: al_soc,       type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_cell_warn, type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_cell_crit, type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_cell_high, type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_delta,     type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_temp,      type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_temp_low,  type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_bms_lost,  type: bool, restore_value: no, initial_value: 'false'}
+  - {id: al_mppt_lost, type: bool, restore_value: no, initial_value: 'false'}
+  - id: al_gen
+    type: int[10]
+    restore_value: no
+    initial_value: '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}'
+  # Backoff після помилки відправки конкретного алерта (rollover-safe через bool + millis())
+  - id: al_backoff
+    type: bool[10]
+    restore_value: no
+    initial_value: '{false, false, false, false, false, false, false, false, false, false}'
+  - id: al_fail_ms
+    type: uint32_t[10]
+    restore_value: no
+    initial_value: '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}'
+
+sensor:
+  # --- JK BMS ---
+  # Замість MQTT expire_after використано стандартний ESPHome фільтр timeout.
+  # У on_value обов'язкова перевірка !isnan(x), щоб публікація NaN від timeout не оновлювала мітку часу!
+  - platform: jk_bms_ble
+    total_voltage:
+      name: "Акумулятор Напруга"
+      id: bms_voltage
+      filters:
+        - timeout: ${bms_stale}
+      on_value:
+        - lambda: |-
+            if (!isnan(x)) id(last_bms_ms) = millis();
+    current:
+      name: "Акумулятор Струм"   # ПЕРЕВІР знак: + заряд, - розряд (від цього залежить inv_power і al_temp_low)
+      id: bms_current
+      filters:
+        - timeout: ${bms_stale}
+      on_value:
+        - lambda: |-
+            if (!isnan(x)) id(last_bms_cur_ms) = millis();
+    temperature_sensor_1:
+      name: "Температура АКБ 1"
+      id: bms_temp1
+      filters:
+        - timeout: ${bms_stale}
+    temperature_sensor_2:
+      name: "Температура АКБ 2"
+      id: bms_temp2
+      filters:
+        - timeout: ${bms_stale}
+    power_tube_temperature:
+      name: "Температура плати BMS"
+      id: bms_mos_temp
+      filters:
+        - timeout: ${bms_stale}
+    state_of_charge:
+      name: "Заряд батареї (%)"
+      id: bms_soc
+      filters:
+        - timeout: ${bms_stale}
+    min_cell_voltage:
+      name: "Мін. напруга комірки"
+      id: bms_min_cell
+      filters:
+        - timeout: ${bms_stale}
+    max_cell_voltage:
+      name: "Макс. напруга комірки"
+      id: bms_max_cell
+      filters:
+        - timeout: ${bms_stale}
+    delta_cell_voltage:
+      name: "Різниця комірок (Delta)"
+      id: bms_delta
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_1:
+      name: "Комірка 1"
+      id: cell_1
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_2:
+      name: "Комірка 2"
+      id: cell_2
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_3:
+      name: "Комірка 3"
+      id: cell_3
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_4:
+      name: "Комірка 4"
+      id: cell_4
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_5:
+      name: "Комірка 5"
+      id: cell_5
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_6:
+      name: "Комірка 6"
+      id: cell_6
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_7:
+      name: "Комірка 7"
+      id: cell_7
+      filters:
+        - timeout: ${bms_stale}
+    cell_voltage_8:
+      name: "Комірка 8"
+      id: cell_8
+      filters:
+        - timeout: ${bms_stale}
+
+  # --- Victron MPPT (запис SOLAR_CHARGER) ---
+  # Напруги панелей в BLE-рекламі SmartSolar немає. Є потужність, струм/напруга АКБ і врожай за день.
+  - platform: victron_ble
+    victron_ble_id: victron_mppt
+    type: BATTERY_VOLTAGE
+    name: "MPPT Напруга АКБ"
+    id: mppt_bat_v
+    filters:
+      - timeout: ${mppt_stale}
+    on_value:
+      - lambda: |-
+          if (!isnan(x)) id(last_mppt_ms) = millis();
+  - platform: victron_ble
+    victron_ble_id: victron_mppt
+    type: BATTERY_CURRENT
+    name: "MPPT Струм заряду"
+    id: mppt_current
+    filters:
+      - timeout: ${mppt_stale}
+    on_value:
+      - lambda: |-
+          if (!isnan(x)) id(last_mppt_ms) = millis();
+          if (!isnan(x)) id(last_mppt_cur_ms) = millis();
+  - platform: victron_ble
+    victron_ble_id: victron_mppt
+    type: PV_POWER
+    name: "Сонячні панелі (Вт)"
+    id: mppt_pv_w
+    filters:
+      - timeout: ${mppt_stale}
+    on_value:
+      - lambda: |-
+          if (!isnan(x)) id(last_mppt_ms) = millis();
+  - platform: victron_ble
+    victron_ble_id: victron_mppt
+    type: YIELD_TODAY
+    name: "MPPT Врожай за день"
+    id: mppt_yield
+    filters:
+      - timeout: ${mppt_stale}
+    on_value:
+      - lambda: |-
+          if (!isnan(x)) id(last_mppt_ms) = millis();
+
+  # --- Оцінена DC-потужність інвертора = (I_MPPT - I_BMS) * U_BMS ---
+  # Це DC-сторона (без урахування ККД інвертора ~85–92% і власного споживання).
+  # Коректно, якщо JK дає + на заряді і немає інших джерел струму в АКБ.
+  # Від'ємний результат лишається видимим: АКБ заряджається не від MPPT або знак JK переплутаний.
+  # Перевіряє свіжість усіх трьох міток (напруга BMS, струм BMS, струм MPPT).
+  - platform: template
+    name: "Потужність інвертора DC (Р)"
+    id: inv_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (id(last_bms_ms) == 0 || id(last_bms_cur_ms) == 0 ||
+          id(last_mppt_ms) == 0 || id(last_mppt_cur_ms) == 0) {
+        return NAN;
+      }
+      uint32_t now = millis();
+      if ((now - id(last_bms_ms)) > ${inv_max_age_ms}u ||
+          (now - id(last_bms_cur_ms)) > ${inv_max_age_ms}u ||
+          (now - id(last_mppt_ms)) > ${inv_max_age_ms}u ||
+          (now - id(last_mppt_cur_ms)) > ${inv_max_age_ms}u) {
+        return NAN;
+      }
+      if (isnan(id(bms_current).state) || isnan(id(mppt_current).state) || isnan(id(bms_voltage).state)) {
+        return NAN;
+      }
+      return (id(mppt_current).state - id(bms_current).state) * id(bms_voltage).state;
+
+button:
+  - platform: template
+    name: "Тест Telegram (показники)"
+    on_press:
+      - script.execute: send_status_report
+  - platform: template
+    name: "Тест Telegram (комірки)"
+    on_press:
+      - script.execute: send_cells_report
+  - platform: restart
+    name: "Перезавантажити ESP32"
+
+interval:
+  # 1. Опитування Telegram. Рідше за 10 с: HTTPS блокує цикл і рве BLE JK.
+  #    Перший запит (offset=-1) лише запам'ятовує останній update_id.
+  #    limit=3 + буфер 16kB запобігають обрізанню JSON та блокуванню черги.
+  - interval: 30s
+    then:
+      - http_request.get:
+          url: !lambda |-
+            if (!id(tg_primed)) {
+              return str_sprintf(
+                "https://api.telegram.org/bot%s/getUpdates?offset=-1&limit=1&timeout=0&allowed_updates=%%5B%%22message%%22%%5D",
+                "${tg_token}");
+            }
+            return str_sprintf(
+              "https://api.telegram.org/bot%s/getUpdates?offset=%u&limit=3&timeout=0&allowed_updates=%%5B%%22message%%22%%5D",
+              "${tg_token}", id(last_update_id) + 1u);
+          capture_response: true
+          max_response_buffer_size: 16kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("tg", "getUpdates HTTP %d", response->status_code);
+                    return;
+                  }
+                  bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                    if (!root["ok"].as<bool>()) return false;
+                    JsonArray res = root["result"].as<JsonArray>();
+                    if (!id(tg_primed)) {
+                      id(tg_primed) = true;
+                      if (res.size() > 0) {
+                        id(last_update_id) = res[res.size() - 1]["update_id"].as<uint32_t>();
+                      }
+                      return true;
+                    }
+                    for (JsonObject upd : res) {
+                      uint32_t uid = upd["update_id"].as<uint32_t>();
+                      if (uid <= id(last_update_id)) continue;
+                      id(last_update_id) = uid;
+                      JsonObject msg = upd["message"];
+                      if (msg.isNull()) continue;
+                      // Відсікаємо ботів і дозволяємо команди лише з авторизованого чату
+                      if (msg["from"]["is_bot"] | false) continue;
+                      int64_t chat_id = msg["chat"]["id"].as<int64_t>();
+                      if (std::to_string(chat_id) != "${tg_chat}") continue;
+                      std::string text = msg["text"] | "";
+                      if (text.find("/status") != std::string::npos ||
+                          text.find("/start") != std::string::npos ||
+                          text.find("показники") != std::string::npos ||
+                          text.find("Показники") != std::string::npos ||
+                          text.find("ПОКАЗНИКИ") != std::string::npos) {
+                        id(pending_status) = true;
+                      } else if (text.find("/cells") != std::string::npos ||
+                                 text.find("комірки") != std::string::npos ||
+                                 text.find("Комірки") != std::string::npos ||
+                                 text.find("КОМІРКИ") != std::string::npos) {
+                        id(pending_cells) = true;
+                      }
+                    }
+                    return true;
+                  });
+                  if (!ok) {
+                    ESP_LOGW("tg", "getUpdates: помилка парсингу JSON (розмір %u байт)", (unsigned)body.size());
+                  }
+          on_error:
+            then:
+              - logger.log: "Telegram getUpdates: помилка запиту"
+
+  # 2. Відправка звіту ПОЗА обробником відповіді (без вкладених TLS-сесій)
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(pending_status);'
+          then:
+            - lambda: 'id(pending_status) = false;'
+            - script.execute: send_status_report
+      - if:
+          condition:
+            lambda: 'return id(pending_cells);'
+          then:
+            - lambda: 'id(pending_cells) = false;'
+            - script.execute: send_cells_report
+
+  # 3. Перевірка алертів з гістерезисом, debounce, backoff та захистом від NaN.
+  #    Прапор ставиться до відправки і скидається (з паузою backoff), якщо саме цей запит не дійшов.
+  - interval: 10s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+
+          auto fmt = [](float v, const char *p) -> std::string {
+            return isnan(v) ? std::string("—") : str_sprintf(p, v);
+          };
+
+          auto chk = [now](bool &flag, bool trig, bool clr,
+                           const std::string &on_msg, const std::string &off_msg, int alert_id) {
+            bool in_backoff = id(al_backoff)[alert_id] &&
+                              ((now - id(al_fail_ms)[alert_id]) < ${tg_retry_backoff_ms}u);
+            if (id(al_backoff)[alert_id] && !in_backoff) {
+              id(al_backoff)[alert_id] = false;
+            }
+            if (!flag && trig && !in_backoff) {
+              flag = true;
+              id(al_gen)[alert_id] = id(al_gen)[alert_id] + 1;
+              id(send_telegram).execute(on_msg, alert_id, id(al_gen)[alert_id]);
+            } else if (flag && clr) {
+              flag = false;
+              id(al_backoff)[alert_id] = false;
+              if (!off_msg.empty()) id(send_telegram).execute(off_msg, 0, 0);
+            }
+          };
+
+          float soc = id(bms_soc).state;
+          float cmin = id(bms_min_cell).state;
+          float cmax = id(bms_max_cell).state;
+          float dlt = id(bms_delta).state;
+          float t1 = id(bms_temp1).state;
+          float t2 = id(bms_temp2).state;
+          float tmax = fmaxf(t1, t2);  // одне NaN ігнорується, обидва NaN лишається NaN
+          float tmin = fminf(t1, t2);
+          float tmos = id(bms_mos_temp).state;
+
+          bool bms_seen = id(last_bms_ms) != 0;
+          bool mppt_seen = id(last_mppt_ms) != 0;
+          uint32_t bms_age = now - id(last_bms_ms);
+          uint32_t mppt_age = now - id(last_mppt_ms);
+
+          // Debounce проти коротких пускових просадок і шумів
+          if (!isnan(cmin) && cmin < 3.0f) {
+            if (id(cnt_cell_warn) < 3) id(cnt_cell_warn)++;
+          } else {
+            id(cnt_cell_warn) = 0;
+          }
+
+          if (!isnan(cmin) && cmin < 2.85f) {
+            if (id(cnt_cell_crit) < 2) id(cnt_cell_crit)++;
+          } else {
+            id(cnt_cell_crit) = 0;
+          }
+
+          if (!isnan(dlt) && dlt > 0.10f) {
+            if (id(cnt_delta) < 3) id(cnt_delta)++;
+          } else {
+            id(cnt_delta) = 0;
+          }
+
+          // Не скидати алерт перегріву на NaN (тільки при валідному значенні нижче порога)
+          bool tmax_hot = !isnan(tmax) && tmax > 40.0f;
+          bool tmos_hot = !isnan(tmos) && tmos > 70.0f;
+          bool tmax_ok  = !isnan(tmax) && tmax < 37.0f;
+          bool tmos_ok  = !isnan(tmos) && tmos < 60.0f;
+
+          // Заряд визначається за струмом АКБ; струм MPPT — лише fallback якщо bms_current == NaN
+          float ipv = id(mppt_current).state;
+          float ibat = id(bms_current).state;
+          bool charging = !isnan(ibat) ? (ibat > 0.5f) : (!isnan(ipv) && ipv > 1.0f);
+          bool charge_stopped = !isnan(ibat) ? (ibat < 0.2f) : (!isnan(ipv) && ipv < 0.3f);
+          bool cold = !isnan(tmin) && tmin < 0.0f;
+          bool cold_done = (!isnan(tmin) && tmin > 3.0f) || charge_stopped;
+
+          // Втрата зв'язку враховує і випадок, коли пристрій відсутній від самого старту ESP32
+          bool bms_lost = (!bms_seen && now > ${start_lost_ms}u) || (bms_seen && bms_age > ${bms_lost_ms}u);
+          bool bms_back = bms_seen && bms_age < 20000u;
+          bool mppt_lost = (!mppt_seen && now > ${start_lost_ms}u) || (mppt_seen && mppt_age > ${mppt_lost_ms}u);
+          bool mppt_back = mppt_seen && mppt_age < 30000u;
+
+          chk(id(al_soc), !isnan(soc) && soc < 20.0f, !isnan(soc) && soc > 25.0f,
+              "⚠️ АКБ 24V: заряд " + fmt(soc, "%.0f%%") + " (нижче 20%)", "", 1);
+          chk(id(al_cell_warn), id(cnt_cell_warn) >= 3, !isnan(cmin) && cmin > 3.1f,
+              "⚠️ Комірка просіла до " + fmt(cmin, "%.3f В") + " (<3.0 В)", "", 2);
+          chk(id(al_cell_crit), id(cnt_cell_crit) >= 2, !isnan(cmin) && cmin > 2.95f,
+              "🚨 КРИТИЧНО: комірка " + fmt(cmin, "%.3f В") + " (<2.85 В, відсічка BMS ~2.69 В)",
+              "✅ Критична просадка комірки минула (min " + fmt(cmin, "%.3f В") + ")", 3);
+          chk(id(al_cell_high), !isnan(cmax) && cmax > 3.58f, !isnan(cmax) && cmax < 3.52f,
+              "🚨 Комірка " + fmt(cmax, "%.3f В") + " (>3.58 В, OVP BMS 3.61 В)", "", 4);
+          chk(id(al_delta), id(cnt_delta) >= 3, !isnan(dlt) && dlt < 0.06f,
+              "⚠️ Розбаланс комірок Δ " + fmt(dlt, "%.3f В"), "", 5);
+          chk(id(al_temp), tmax_hot || tmos_hot, tmax_ok && tmos_ok,
+              "🔥 Температура: АКБ " + fmt(tmax, "%.1f°C") + ", плата BMS " + fmt(tmos, "%.1f°C"),
+              "✅ Температура повернулась у норму (АКБ " + fmt(tmax, "%.1f°C") + ", BMS " + fmt(tmos, "%.1f°C") + ")", 6);
+          chk(id(al_temp_low), charging && cold, cold_done,
+              "❄️ Заряд LiFePO4 при " + fmt(tmin, "%.1f°C") + " (нижче 0°C)",
+              "✅ Ризик холодного заряду LiFePO4 минув", 7);
+          chk(id(al_bms_lost), bms_lost, bms_back,
+              "🚨 Немає зв'язку із JK BMS (BLE) більше 60 с",
+              "✅ Зв'язок із JK BMS відновлено", 8);
+          chk(id(al_mppt_lost), mppt_lost, mppt_back,
+              "⚠️ Немає даних від Victron MPPT більше 2 хв",
+              "✅ Дані від Victron MPPT відновлено", 9);
+
+script:
+  # Скидає прапор алерта і вмикає backoff, якщо не дійшов саме цей запит (старіша спроба ігнорується).
+  - id: telegram_failed
+    mode: queued
+    max_runs: 8
+    parameters:
+      alert_id: int
+      generation: int
+    then:
+      - lambda: |-
+          if (alert_id < 1 || alert_id > 9) return;
+          if (id(al_gen)[alert_id] != generation) return;
+          id(al_backoff)[alert_id] = true;
+          id(al_fail_ms)[alert_id] = millis();
+          switch (alert_id) {
+            case 1: id(al_soc) = false; break;
+            case 2: id(al_cell_warn) = false; break;
+            case 3: id(al_cell_crit) = false; break;
+            case 4: id(al_cell_high) = false; break;
+            case 5: id(al_delta) = false; break;
+            case 6: id(al_temp) = false; break;
+            case 7: id(al_temp_low) = false; break;
+            case 8: id(al_bms_lost) = false; break;
+            case 9: id(al_mppt_lost) = false; break;
+            default: break;
+          }
+
+  # Просте текстове сповіщення. queued (max_runs: 8) — не губить одночасні алерти і не переповнює цикл.
+  - id: send_telegram
+    mode: queued
+    max_runs: 8
+    parameters:
+      message: string
+      alert_id: int
+      generation: int
+    then:
+      - http_request.post:
+          url: "https://api.telegram.org/bot${tg_token}/sendMessage"
+          request_headers:
+            Content-Type: application/json
+          json: !lambda |-
+            root["chat_id"] = "${tg_chat}";
+            root["text"] = message;
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 200) return;
+                  ESP_LOGW("tg", "sendMessage HTTP %d", response->status_code);
+                  id(telegram_failed).execute(alert_id, generation);
+          on_error:
+            then:
+              - lambda: |-
+                  ESP_LOGW("tg", "sendMessage: помилка запиту");
+                  id(telegram_failed).execute(alert_id, generation);
+
+  # Повний звіт + постійна кнопка внизу чату (без виводу "nan")
+  - id: send_status_report
+    mode: queued
+    max_runs: 1
+    then:
+      - http_request.post:
+          url: "https://api.telegram.org/bot${tg_token}/sendMessage"
+          request_headers:
+            Content-Type: application/json
+          json: !lambda |-
+            auto fmt = [](float v, const char *p) -> std::string {
+              return isnan(v) ? std::string("—") : str_sprintf(p, v);
+            };
+            std::string text;
+            text.reserve(560);
+            text += "🔋 АКБ 24V (LiFePO4 8S)\n";
+            text += "• Заряд: " + fmt(id(bms_soc).state, "%.0f%%") +
+                    " | Напруга: " + fmt(id(bms_voltage).state, "%.2f В") + "\n";
+            text += "• Струм АКБ: " + fmt(id(bms_current).state, "%.1f А") + "\n";
+            text += "• Температура: " + fmt(id(bms_temp1).state, "%.1f°C") + " / " +
+                    fmt(id(bms_temp2).state, "%.1f°C") +
+                    " (BMS: " + fmt(id(bms_mos_temp).state, "%.1f°C") + ")\n";
+            text += "☀️ Сонце та Навантаження\n";
+            text += "• Панелі: " + fmt(id(mppt_pv_w).state, "%.0f Вт") +
+                    " | сьогодні " + fmt(id(mppt_yield).state, "%.2f кВт·год") + "\n";
+            text += "• Струм MPPT: " + fmt(id(mppt_current).state, "%.1f А") + "\n";
+            text += "• Інвертор DC (оцінка): " + fmt(id(inv_power).state, "%.0f Вт");
+
+            root["chat_id"] = "${tg_chat}";
+            root["text"] = text;
+            JsonObject rm = root["reply_markup"].to<JsonObject>();
+            JsonArray kb = rm["keyboard"].to<JsonArray>();
+            JsonArray row = kb.add<JsonArray>();
+            JsonObject btn = row.add<JsonObject>();
+            btn["text"] = "📊 Поточні показники";
+            JsonObject btn2 = row.add<JsonObject>();
+            btn2["text"] = "🔋 Комірки";
+            rm["resize_keyboard"] = true;
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200)
+                    ESP_LOGW("tg", "status sendMessage HTTP %d", response->status_code);
+          on_error:
+            then:
+              - logger.log: "Telegram status: помилка запиту"
+
+  # Окремий звіт по комірках (кнопка «🔋 Комірки», без виводу "nan")
+  - id: send_cells_report
+    mode: queued
+    max_runs: 1
+    then:
+      - http_request.post:
+          url: "https://api.telegram.org/bot${tg_token}/sendMessage"
+          request_headers:
+            Content-Type: application/json
+          json: !lambda |-
+            auto fmt = [](float v, const char *p) -> std::string {
+              return isnan(v) ? std::string("—") : str_sprintf(p, v);
+            };
+            std::string text;
+            text.reserve(400);
+            text += "🔋 Комірки LiFePO4 8S\n";
+            text += "• min " + fmt(id(bms_min_cell).state, "%.3f В") +
+                    " | max " + fmt(id(bms_max_cell).state, "%.3f В") +
+                    " | Δ " + fmt(id(bms_delta).state, "%.3f В") + "\n";
+            text += "  1: " + fmt(id(cell_1).state, "%.3f") +
+                    " | 2: " + fmt(id(cell_2).state, "%.3f") +
+                    " | 3: " + fmt(id(cell_3).state, "%.3f") +
+                    " | 4: " + fmt(id(cell_4).state, "%.3f") + "\n";
+            text += "  5: " + fmt(id(cell_5).state, "%.3f") +
+                    " | 6: " + fmt(id(cell_6).state, "%.3f") +
+                    " | 7: " + fmt(id(cell_7).state, "%.3f") +
+                    " | 8: " + fmt(id(cell_8).state, "%.3f");
+
+            root["chat_id"] = "${tg_chat}";
+            root["text"] = text;
+            JsonObject rm = root["reply_markup"].to<JsonObject>();
+            JsonArray kb = rm["keyboard"].to<JsonArray>();
+            JsonArray row = kb.add<JsonArray>();
+            JsonObject btn = row.add<JsonObject>();
+            btn["text"] = "📊 Поточні показники";
+            JsonObject btn2 = row.add<JsonObject>();
+            btn2["text"] = "🔋 Комірки";
+            rm["resize_keyboard"] = true;
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200)
+                    ESP_LOGW("tg", "cells sendMessage HTTP %d", response->status_code);
+          on_error:
+            then:
+              - logger.log: "Telegram cells: помилка запиту"
