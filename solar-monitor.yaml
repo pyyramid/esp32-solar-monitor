@@ -84,7 +84,7 @@ esp32_ble_tracker:
     active: false
 
 ble_client:
-  - mac_address: "A4:C1:38:06:E1:9F"
+  - mac_address: "A4:A4:A4:A4:A4:A4"
     id: jkbms_ble
 
 jk_bms_ble:
@@ -96,7 +96,7 @@ jk_bms_ble:
 
 victron_ble:
   - id: victron_mppt
-    mac_address: "F2:F4:BA:8D:3A:73"
+    mac_address: "F2:F2:F2:F2:F2:F2"
     bindkey: !secret victron_bindkey
 
 globals:
